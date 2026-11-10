@@ -1,0 +1,5 @@
+model,clips,mean_wer,median_wer,mean_rtf,total_processing_s,total_audio_s
+base,50,0.217,0.189,0.119,37.994,335.25
+large-v3-turbo,50,0.187,0.148,1.255,399.964,335.25
+small,50,0.185,0.14,0.288,92.726,335.25
+tiny,50,0.238,0.2,0.057,18.178,335.25

@@ -1,32 +1,105 @@
-import { useState } from "react";
+import { useState, useEffect } from "react";
+import type { DragEvent, MouseEvent } from "react";
 import { useNavigate } from "react-router-dom";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Upload } from "lucide-react";
+import { uploadMeeting } from "@/api/client";
 
 type Domain = "general" | "software_engineering" | "business";
+
+const ACCEPTED_TYPES = [
+  "audio/wav",
+  "audio/x-wav",
+  "audio/mpeg",
+  "audio/mp3",
+  "audio/mp4",
+  "audio/x-m4a",
+];
+const MAX_SIZE_MB = 500;
 
 export function UploadPage() {
   const navigate = useNavigate();
   const [file, setFile] = useState<File | null>(null);
   const [domain, setDomain] = useState<Domain>("general");
+  const [isDragging, setIsDragging] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    const prevent = (e: Event) => e.preventDefault();
+    window.addEventListener("dragover", prevent);
+    window.addEventListener("drop", prevent);
+    return () => {
+      window.removeEventListener("dragover", prevent);
+      window.removeEventListener("drop", prevent);
+    };
+  }, []);
+
+  const validateAndSetFile = (candidate: File) => {
+    setError(null);
+
+    if (candidate.size === 0) {
+      setError("Selected file is empty.");
+      return;
+    }
+    if (!ACCEPTED_TYPES.includes(candidate.type)) {
+      setError(
+        `Unsupported file type: ${candidate.type || "unknown"}. ` +
+          `Please select a WAV, MP3, or M4A file.`,
+      );
+      return;
+    }
+    const sizeMB = candidate.size / 1024 / 1024;
+    if (sizeMB > MAX_SIZE_MB) {
+      setError(
+        `File is too large: ${sizeMB.toFixed(1)} MB. Maximum is ${MAX_SIZE_MB} MB.`,
+      );
+      return;
+    }
+
+    setFile(candidate);
+  };
 
   const handleFileSelect = () => {
     const input = document.createElement("input");
     input.type = "file";
-    input.accept = "audio/wav,audio/mp3,audio/m4a,audio/*";
-    input.onchange = (e) => {
-      const selected = (e.target as HTMLInputElement).files?.[0] ?? null;
-      setFile(selected);
+    input.accept = "audio/wav,audio/mp3,audio/m4a";
+    input.onchange = (e: Event) => {
+      const selected = (e.target as HTMLInputElement).files?.[0];
+      if (selected) validateAndSetFile(selected);
     };
     input.click();
   };
 
   const handleProcess = async () => {
     if (!file) return;
-    // TODO: upload file to FastAPI backend
-    // For now, just navigate to processing with a fake ID
-    navigate("/processing/temp-123");
+    try {
+      const meeting = await uploadMeeting(file, domain);
+      navigate(`/processing/${meeting.id}`);
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : "Unknown error";
+      setError(message);
+    }
+  };
+
+  const handleDragOver = (e: DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setIsDragging(true);
+  };
+
+  const handleDragLeave = (e: DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setIsDragging(false);
+  };
+
+  const handleDrop = (e: DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setIsDragging(false);
+    const dropped = e.dataTransfer.files[0];
+    if (dropped) validateAndSetFile(dropped);
   };
 
   return (
@@ -36,24 +109,37 @@ export function UploadPage() {
         Upload a recording to transcribe, summarise and extract action items.
       </p>
 
-      <Card className="mt-6 p-10">
+      <Card
+        className={`mt-6 p-10 transition ${
+          isDragging ? "ring-2 ring-primary bg-primary/5" : ""
+        } ${error ? "ring-2 ring-destructive" : ""}`}
+        onDragOver={handleDragOver}
+        onDragLeave={handleDragLeave}
+        onDrop={handleDrop}
+      >
         <div
           onClick={handleFileSelect}
-          className="border-2 border-dashed rounded-lg p-16 flex flex-col items-center justify-center cursor-pointer hover:bg-accent/30 transition"
+          className={`border-2 border-dashed rounded-lg p-16 flex flex-col items-center justify-center cursor-pointer hover:bg-accent/30 transition ${
+            isDragging ? "border-primary" : "border-input"
+          }`}
         >
-          <Upload className="h-10 w-10 text-muted-foreground mb-4" />
-          <p className="text-lg font-medium">
-            {file ? file.name : "Drop an audio file here"}
+          <Upload className="h-10 w-10 text-muted-foreground mb-4 pointer-events-none" />
+          <p className="text-lg font-medium pointer-events-none">
+            {isDragging
+              ? "Drop to upload"
+              : file
+                ? file.name
+                : "Drop an audio file here"}
           </p>
-          <p className="text-sm text-muted-foreground mt-1">
+          <p className="text-sm text-muted-foreground mt-1 pointer-events-none">
             {file
               ? `${(file.size / 1024 / 1024).toFixed(1)} MB`
-              : "Supports WAV, MP3, M4A ; Up to 60 minutes"}
+              : "Supports WAV, MP3, M4A · Up to 60 minutes"}
           </p>
           <Button
             variant="outline"
             className="mt-6"
-            onClick={(e: React.MouseEvent) => {
+            onClick={(e: MouseEvent) => {
               e.stopPropagation();
               handleFileSelect();
             }}
@@ -62,6 +148,8 @@ export function UploadPage() {
           </Button>
         </div>
       </Card>
+
+      {error && <p className="mt-3 text-sm text-destructive">{error}</p>}
 
       <div className="mt-10">
         <h2 className="text-sm font-semibold">Meeting type</h2>
