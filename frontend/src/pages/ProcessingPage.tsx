@@ -20,6 +20,8 @@ interface ProcessingEvent {
 const PIPELINE_STAGES: Array<{ id: string; label: string }> = [
   { id: "init", label: "Starting pipeline" },
   { id: "transcription", label: "Transcribing audio (Whisper)" },
+  { id: "diarization", label: "Identifying speakers (pyannote)" },
+  { id: "merging", label: "Attributing segments to speakers" },
   { id: "persistence", label: "Saving transcript" },
 ];
 
@@ -42,40 +44,103 @@ export function ProcessingPage() {
     return () => clearInterval(interval);
   }, [isDone, error]);
 
-  useEffect(() => {
-    if (!meetingId) return;
+useEffect(() => {
+  if (!meetingId) return;
+  let cancelled = false;
+  let events: EventSource | null = null;
+  let reconnectAttempts = 0;
+  let pollInterval: ReturnType<typeof setInterval> | null = null;
 
-    const events = new EventSource(`${API_BASE}/meetings/${meetingId}/events`);
+  const handleEvent = (data: ProcessingEvent) => {
+    // Ignore keepalive events for the UI
+    if (data.stage === "keepalive") return;
+
+    if (data.stage && data.stage !== "reconnected") setCurrentStage(data.stage);
+    if (typeof data.progress === "number") setProgress(data.progress);
+    if (data.message) setMessage(data.message);
+
+    if (data.status === "ready") {
+      cleanup();
+      setIsDone(true);
+      setTimeout(() => navigate(`/review/${meetingId}`), 800);
+    } else if (data.status === "failed") {
+      cleanup();
+      setError(data.error ?? "Processing failed");
+    }
+  };
+
+  const cleanup = () => {
+    cancelled = true;
+    if (events) {
+      events.close();
+      events = null;
+    }
+    if (pollInterval) {
+      clearInterval(pollInterval);
+      pollInterval = null;
+    }
+  };
+
+  const startPollingFallback = () => {
+    console.log("Falling back to polling");
+    pollInterval = setInterval(async () => {
+      if (cancelled) return;
+      try {
+        const res = await fetch(`${API_BASE}/meetings/${meetingId}`);
+        if (!res.ok) return;
+        const meeting = await res.json();
+        if (meeting.status === "ready") {
+          cleanup();
+          setIsDone(true);
+          setTimeout(() => navigate(`/review/${meetingId}`), 800);
+        } else if (meeting.status === "failed") {
+          cleanup();
+          setError(meeting.error_message ?? "Processing failed");
+        }
+      } catch {
+        // Keep trying — polling is resilient
+      }
+    }, 3000);
+  };
+
+  const connect = () => {
+    if (cancelled) return;
+    events = new EventSource(`${API_BASE}/meetings/${meetingId}/events`);
+
+    events.onopen = () => {
+      reconnectAttempts = 0;
+    };
 
     events.onmessage = (e) => {
       try {
-        const data: ProcessingEvent = JSON.parse(e.data);
-        if (data.stage) setCurrentStage(data.stage);
-        if (typeof data.progress === "number") setProgress(data.progress);
-        if (data.message) setMessage(data.message);
-
-        if (data.status === "ready") {
-          setIsDone(true);
-          events.close();
-          setTimeout(() => navigate(`/review/${meetingId}`), 800);
-        } else if (data.status === "failed") {
-          setError(data.error ?? "Processing failed");
-          events.close();
-        }
+        handleEvent(JSON.parse(e.data));
       } catch (err: unknown) {
-        const msg = err instanceof Error ? err.message : "Unknown error";
-        setError(`Failed to parse event: ${msg}`);
-        events.close();
+        console.error("Failed to parse SSE event:", err);
       }
     };
 
     events.onerror = () => {
-      events.close();
-      setError("Lost connection to backend. Please check the backend is running.");
-    };
+      if (cancelled) return;
+      events?.close();
+      events = null;
 
-    return () => events.close();
-  }, [meetingId, navigate]);
+      reconnectAttempts++;
+      if (reconnectAttempts < 3) {
+        // Exponential backoff: 1s, 2s, 4s
+        const delay = Math.pow(2, reconnectAttempts - 1) * 1000;
+        console.log(`SSE disconnected, reconnecting in ${delay}ms (attempt ${reconnectAttempts})`);
+        setTimeout(connect, delay);
+      } else {
+        console.log("SSE reconnection failed — falling back to polling");
+        startPollingFallback();
+      }
+    };
+  };
+
+  connect();
+
+  return cleanup;
+}, [meetingId, navigate]);
 
   const stageStatus = (stageId: string): StageStatus => {
     if (error) {

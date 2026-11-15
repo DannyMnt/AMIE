@@ -1,3 +1,12 @@
+import os
+os.environ["OMP_NUM_THREADS"] = "1"
+os.environ["MKL_NUM_THREADS"] = "1"
+os.environ["OPENBLAS_NUM_THREADS"] = "1"
+os.environ["VECLIB_MAXIMUM_THREADS"] = "1"
+os.environ["NUMEXPR_NUM_THREADS"] = "1"
+os.environ["KMP_DUPLICATE_LIB_OK"] = "TRUE"
+os.environ["OBJC_DISABLE_INITIALIZE_FORK_SAFETY"] = "YES"
+
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
@@ -7,6 +16,8 @@ from loguru import logger
 from db.session import init_db
 from api import meetings, health
 
+import os
+os.environ["KMP_DUPLICATE_LIB_OK"] = "TRUE"
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -43,5 +54,5 @@ if __name__ == "__main__":
         "main:app",
         host="127.0.0.1",
         port=8000,
-        reload=True,
+        reload=False,
     )

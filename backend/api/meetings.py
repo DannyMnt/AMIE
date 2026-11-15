@@ -42,18 +42,43 @@ async def meeting_events(meeting_id: UUID):
         with Session(engine) as session:
             meeting = session.get(Meeting, meeting_id)
             if meeting:
-                yield f"data: {json.dumps({'status': meeting.status, 'stage': 'init'})}\n\n"
+                status_value = meeting.status.value if hasattr(meeting.status, "value") else meeting.status
+                initial_event = {
+                    "status": status_value,
+                    "stage": "reconnected" if meeting.status == MeetingStatus.PROCESSING else "init",
+                    "message": "Reconnected to processing" if meeting.status == MeetingStatus.PROCESSING else "Connected",
+                }
+                yield f"data: {json.dumps(initial_event)}\n\n"
+
+                if meeting.status in (MeetingStatus.READY, MeetingStatus.FAILED):
+                    final_event = {
+                        "status": status_value,
+                        "stage": "complete" if meeting.status == MeetingStatus.READY else "error",
+                        "progress": 1.0 if meeting.status == MeetingStatus.READY else None,
+                        "error": meeting.error_message,
+                    }
+                    yield f"data: {json.dumps(final_event)}\n\n"
+                    return
 
         while True:
             try:
-                event = await asyncio.wait_for(queue.get(), timeout=30.0)
+                event = await asyncio.wait_for(queue.get(), timeout=10.0)
                 yield f"data: {json.dumps(event)}\n\n"
                 if event.get("status") in ("ready", "failed"):
-                    break
+                    return
             except asyncio.TimeoutError:
-                yield ": keepalive\n\n"
+                # Send a real keepalive event, not a comment
+                yield f"data: {json.dumps({'stage': 'keepalive'})}\n\n"
 
-    return StreamingResponse(event_generator(), media_type="text/event-stream")
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 @router.get("/", response_model=List[Meeting])
 def list_meetings(session: Session = Depends(get_session)):

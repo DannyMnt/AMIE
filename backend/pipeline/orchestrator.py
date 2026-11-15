@@ -1,13 +1,3 @@
-"""
-Pipeline orchestrator — runs the full processing pipeline for a meeting.
-
-Current implementation includes Whisper transcription and persistence.
-Diarization, LLM extraction, and PII detection will be added in subsequent iterations.
-
-Called as a FastAPI BackgroundTask after a successful upload. Pushes
-progress events to the SSE event queue so the frontend can display real-time
-status updates without polling.
-"""
 from __future__ import annotations
 
 import asyncio
@@ -23,7 +13,9 @@ from db.session import engine
 from models.meeting import Meeting, MeetingStatus
 from models.speaker import Speaker, NameSource
 from models.transcript import TranscriptSegment
-from services.transcription import transcribe_file
+from pipeline.merge import merge, AttributedSegmentDTO
+from services.transcription import transcribe_file, TranscriptSegmentDTO
+from services.diarization import diarize_file, SpeakerTurn
 
 
 # ---------------------------------------------------------------------------
@@ -76,45 +68,72 @@ def _run_transcription(meeting: Meeting) -> list:
     logger.info(f"[{meeting.id}] Transcription produced {len(segments)} segments")
     return segments
 
+def _run_diarization(meeting: Meeting) -> list[SpeakerTurn]:
+    logger.info(f"[{meeting.id}] Stage: diarization")
+    _safe_push_event(meeting.id, {
+        "status": "processing", 
+        "stage": "diarization",
+        "progress": 0.5,
+        "message": "Identifying speakers…",
+    })
+    turns = diarize_file(Path(meeting.audio_path))
+    logger.info(f"[{meeting.id}] Diarization produced {len(turns)} turns")
+    return turns
 
-def _persist_transcript(
-    session: Session, meeting: Meeting, segments: list
-) -> Speaker:
-    """
-    Stage 2: persist the transcript segments to the database.
-    Creates a placeholder speaker for all segments until diarization is added.
-    """
+def _run_merge(
+    meeting: Meeting,
+    segments: list[TranscriptSegmentDTO],
+    turns: list[SpeakerTurn],
+) -> list[AttributedSegmentDTO]:
+    logger.info(f"[{meeting.id}] Stage: merging")
+    _safe_push_event(meeting.id, {
+        "status": "processing", 
+        "stage": "merging",
+        "progress": 0.75, 
+        "message": "Attributing segments to speakers…",
+    })
+    attributed = merge(segments, turns)
+    return attributed
+
+def _persist(
+    session: Session,
+    meeting: Meeting,
+    attributed: list[AttributedSegmentDTO],
+) -> None:
+    """Create Speaker rows (one per detected speaker) and TranscriptSegment rows."""
     logger.info(f"[{meeting.id}] Stage: persistence")
     _safe_push_event(meeting.id, {
-        "status": "processing",
-        "stage": "persistence",
-        "progress": 0.8,
-        "message": "Saving transcript…",
+        "status": "processing", "stage": "persistence",
+        "progress": 0.9, "message": "Saving transcript and speakers…",
     })
 
-    # Placeholder speaker (replace with real diarization output once implemented)
-    speaker = Speaker(
-        id=uuid4(),
-        meeting_id=meeting.id,
-        anonymous_label="Speaker_01",
-        assigned_name=None,
-        name_source=NameSource.UNASSIGNED,
-    )
-    session.add(speaker)
-    session.flush()
+    # Create one Speaker row per distinct anonymous label
+    distinct_labels = sorted({seg.speaker_label for seg in attributed})
+    speaker_id_by_label: dict[str, UUID] = {}
+    for label in distinct_labels:
+        speaker = Speaker(
+            id=uuid4(),
+            meeting_id=meeting.id,
+            anonymous_label=label,
+            assigned_name=None,
+            name_source=NameSource.UNASSIGNED,
+        )
+        session.add(speaker)
+        session.flush()
+        speaker_id_by_label[label] = speaker.id
 
-    for seg in segments:
+    # Persist transcript segments, each linked to its speaker
+    for seg in attributed:
         session.add(TranscriptSegment(
             id=uuid4(),
             meeting_id=meeting.id,
-            speaker_id=speaker.id,
+            speaker_id=speaker_id_by_label[seg.speaker_label],
             start_time=seg.start_time,
             end_time=seg.end_time,
             text=seg.text,
             confidence=seg.confidence,
             is_edited=False,
         ))
-    return speaker
 
 
 # ---------------------------------------------------------------------------
@@ -150,7 +169,6 @@ def process_meeting(meeting_id: UUID) -> None:
         })
 
         try:
-            # Stage 1: Transcription
             segments = _run_transcription(meeting)
 
             if not segments:
@@ -159,23 +177,19 @@ def process_meeting(meeting_id: UUID) -> None:
                     "The audio file may be silent or unreadable."
                 )
 
-            # Stage 2: Persist transcript
-            _persist_transcript(session, meeting, segments)
+            turns = _run_diarization(meeting)
 
-            # TODO (Sprint C3): Stage 3 — Diarization (pyannote)
-            # TODO (Sprint C3): Stage 4 — Segment merging
-            # TODO (Sprint C4): Stage 5 — Chunking
-            # TODO (Sprint C4): Stage 6 — Prompt management
-            # TODO (Sprint C4): Stage 7 — LLM extraction
-            # TODO (Sprint C4): Stage 8 — Output validation
-            # TODO (Sprint C4): Stage 9 — PII detection
-            # TODO (Sprint C4): Stage 10 — Speaker name resolution
+            attributed = _run_merge(meeting, segments, turns)
 
-            # Finalise
+            _persist(session, meeting, attributed)
+            
             meeting.status = MeetingStatus.READY
             meeting.processed_at = datetime.now(timezone.utc)
             meeting.processing_duration_s = time.perf_counter() - started_at
-            meeting.models_used = {"whisper": "small"}
+            meeting.models_used = {
+                "whisper": "small",
+                "diarization": "pyannote/speaker-diarization-3.1",
+            }
             session.add(meeting)
             session.commit()
 
@@ -184,10 +198,8 @@ def process_meeting(meeting_id: UUID) -> None:
                 f"{meeting.processing_duration_s:.1f}s"
             )
             _safe_push_event(meeting_id, {
-                "status": "ready",
-                "stage": "complete",
-                "progress": 1.0,
-                "message": "Done",
+                "status": "ready", "stage": "complete",
+                "progress": 1.0, "message": "Done",
                 "duration_s": meeting.processing_duration_s,
             })
 
@@ -200,8 +212,6 @@ def process_meeting(meeting_id: UUID) -> None:
             session.commit()
 
             _safe_push_event(meeting_id, {
-                "status": "failed",
-                "stage": "error",
-                "progress": None,
-                "error": str(e),
+                "status": "failed", "stage": "error",
+                "progress": None, "error": str(e),
             })
