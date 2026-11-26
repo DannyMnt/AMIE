@@ -7,6 +7,14 @@ from faster_whisper import WhisperModel
 from loguru import logger
 from functools import lru_cache
 from pydantic import BaseModel
+import os
+import psutil
+import imageio_ffmpeg
+from pydub import AudioSegment
+
+AudioSegment.converter = imageio_ffmpeg.get_ffmpeg_exe()
+AudioSegment.ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
+AudioSegment.ffprobe = imageio_ffmpeg.get_ffmpeg_exe()
 
 
 class TranscriptSegmentDTO(BaseModel):
@@ -21,11 +29,19 @@ DEFAULT_COMPUTE_TYPE = "int8"
 DEFAULT_LANGUAGE = "en"
 DEFAULT_BEAM_SIZE = 5
 
+def _get_whisper_threads() -> int:
+    try:
+        physical = psutil.cpu_count(logical=False) or 4
+    except Exception:
+        physical = max(1, (os.cpu_count() or 4) // 2)
+    return min(16, max(1, physical))
+
+
 
 @lru_cache(maxsize=4)
 def _load_model(model_size: str, compute_type: str) -> WhisperModel:
     logger.info(f"Loading Whisper model: {model_size} ({compute_type})")
-    return WhisperModel(model_size, device="cpu", compute_type=compute_type)
+    return WhisperModel(model_size, device="cpu", cpu_threads=_get_whisper_threads(), compute_type=compute_type)
 
 
 def _load_audio_as_float32(audio_path: Path) -> tuple[np.ndarray, int]:

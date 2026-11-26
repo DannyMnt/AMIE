@@ -6,6 +6,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from uuid import UUID, uuid4
 
+from requests import session
+
+from models import meeting
 from loguru import logger
 from sqlmodel import Session
 
@@ -16,18 +19,9 @@ from models.transcript import TranscriptSegment
 from pipeline.merge import merge, AttributedSegmentDTO
 from services.transcription import transcribe_file, TranscriptSegmentDTO
 from services.diarization import diarize_file, SpeakerTurn
-
-
-# ---------------------------------------------------------------------------
-# Event pushing (SSE)
-# ---------------------------------------------------------------------------
-# The orchestrator pushes progress events to an in-memory queue consumed by
-# the SSE endpoint. Because the orchestrator runs in a background thread
-# (synchronous), and the queue lives in the main asyncio event loop, we need
-# a small bridge to schedule the async put() safely from the thread.
-# If the event loop or push function isn't available (e.g. during unit tests),
-# event pushes are silently dropped.
-
+from pipeline.extract import extract_artefacts, ExtractionResult
+from models.artefacts import Decision, ActionItem, OpenQuestion
+from models.transcript import Summary
 
 def _safe_push_event(meeting_id: UUID, event: dict) -> None:
     """
@@ -36,7 +30,7 @@ def _safe_push_event(meeting_id: UUID, event: dict) -> None:
     hasn't been imported yet).
     """
     try:
-        from api.meetings import push_event  # local import avoids circular dependency
+        from api.meetings import push_event
         try:
             loop = asyncio.get_event_loop()
         except RuntimeError:
@@ -48,14 +42,7 @@ def _safe_push_event(meeting_id: UUID, event: dict) -> None:
     except Exception as e:
         logger.debug(f"Could not push event for meeting {meeting_id}: {e}")
 
-
-# ---------------------------------------------------------------------------
-# Pipeline stages
-# ---------------------------------------------------------------------------
-
-
 def _run_transcription(meeting: Meeting) -> list:
-    """Stage 1: transcribe the audio file using Whisper."""
     logger.info(f"[{meeting.id}] Stage: transcription")
     _safe_push_event(meeting.id, {
         "status": "processing",
@@ -95,6 +82,17 @@ def _run_merge(
     attributed = merge(segments, turns)
     return attributed
 
+def _run_extraction(
+    meeting: Meeting,
+    attributed: list,
+) -> ExtractionResult:
+    logger.info(f"[{meeting.id}] Stage: extraction")
+    _safe_push_event(meeting.id, {
+        "status": "processing", "stage": "extraction",
+        "progress": 0.85, "message": "Extracting artefacts with local LLM…",
+    })
+    return extract_artefacts(attributed, domain_preset=meeting.domain_preset.value)
+
 def _persist(
     session: Session,
     meeting: Meeting,
@@ -107,7 +105,6 @@ def _persist(
         "progress": 0.9, "message": "Saving transcript and speakers…",
     })
 
-    # Create one Speaker row per distinct anonymous label
     distinct_labels = sorted({seg.speaker_label for seg in attributed})
     speaker_id_by_label: dict[str, UUID] = {}
     for label in distinct_labels:
@@ -122,7 +119,6 @@ def _persist(
         session.flush()
         speaker_id_by_label[label] = speaker.id
 
-    # Persist transcript segments, each linked to its speaker
     for seg in attributed:
         session.add(TranscriptSegment(
             id=uuid4(),
@@ -135,17 +131,55 @@ def _persist(
             is_edited=False,
         ))
 
+def _persist_artefacts(
+    session: Session,
+    meeting: Meeting,
+    extraction: ExtractionResult,
+) -> None:
+    logger.info(f"[{meeting.id}] Persisting extracted artefacts")
 
-# ---------------------------------------------------------------------------
-# Orchestrator entry point
-# ---------------------------------------------------------------------------
+    if extraction.summary:
+        summary_row = Summary(
+            meeting_id=meeting.id,
+            text=extraction.summary,
+            is_edited=False,
+        )
+        session.add(summary_row)
 
+    for d in extraction.decisions:
+        session.add(Decision(
+            id=uuid4(),
+            meeting_id=meeting.id,
+            text=d.text,
+            supporting_segment_ids=[],
+            is_user_added=False,
+            is_edited=False,
+        ))
+
+    for a in extraction.action_items:
+        session.add(ActionItem(
+            id=uuid4(),
+            meeting_id=meeting.id,
+            task=a.task,
+            owner=a.owner,
+            deadline=a.deadline,
+            supporting_segment_ids=[],
+            is_user_added=False,
+            is_edited=False,
+        ))
+
+    for q in extraction.open_questions:
+        session.add(OpenQuestion(
+            id=uuid4(),
+            meeting_id=meeting.id,
+            text=q.text,
+            supporting_segment_ids=[],
+            is_resolved=False,
+            is_user_added=False,
+            is_edited=False,
+        ))
 
 def process_meeting(meeting_id: UUID) -> None:
-    """
-    Run the full processing pipeline for a meeting.
-    Called as a background task after an audio file is uploaded.
-    """
     logger.info(f"[{meeting_id}] Pipeline started")
     started_at = time.perf_counter()
 
@@ -155,22 +189,18 @@ def process_meeting(meeting_id: UUID) -> None:
             logger.error(f"[{meeting_id}] Meeting not found in database")
             return
 
-        # Mark as processing
         meeting.status = MeetingStatus.PROCESSING
         session.add(meeting)
         session.commit()
         session.refresh(meeting)
 
         _safe_push_event(meeting_id, {
-            "status": "processing",
-            "stage": "init",
-            "progress": 0.0,
-            "message": "Starting pipeline…",
+            "status": "processing", "stage": "init",
+            "progress": 0.0, "message": "Starting pipeline…",
         })
 
         try:
             segments = _run_transcription(meeting)
-
             if not segments:
                 raise RuntimeError(
                     "Transcription produced zero segments. "
@@ -182,13 +212,17 @@ def process_meeting(meeting_id: UUID) -> None:
             attributed = _run_merge(meeting, segments, turns)
 
             _persist(session, meeting, attributed)
-            
+
+            extraction = _run_extraction(meeting, attributed)
+            _persist_artefacts(session, meeting, extraction)
+
             meeting.status = MeetingStatus.READY
             meeting.processed_at = datetime.now(timezone.utc)
             meeting.processing_duration_s = time.perf_counter() - started_at
             meeting.models_used = {
                 "whisper": "small",
                 "diarization": "pyannote/speaker-diarization-3.1",
+                "llm": "phi3",
             }
             session.add(meeting)
             session.commit()

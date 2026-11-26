@@ -17,6 +17,8 @@ from uuid import uuid4
 from fastapi.responses import StreamingResponse
 import asyncio
 import json
+from models.artefacts import Decision, ActionItem, OpenQuestion
+from models.transcript import Summary
 
 router = APIRouter(prefix="/meetings", tags=["meetings"])
 _event_queues: dict[UUID, asyncio.Queue] = {}
@@ -35,7 +37,6 @@ async def push_event(meeting_id: UUID, event: dict) -> None:
 
 @router.get("/{meeting_id}/events")
 async def meeting_events(meeting_id: UUID):
-    """Stream processing events for a meeting via Server-Sent Events."""
     queue = get_event_queue(meeting_id)
 
     async def event_generator():
@@ -82,7 +83,6 @@ async def meeting_events(meeting_id: UUID):
 
 @router.get("/", response_model=List[Meeting])
 def list_meetings(session: Session = Depends(get_session)):
-    """Return all meetings, newest first."""
     meetings = session.exec(
         select(Meeting).order_by(Meeting.uploaded_at.desc())
     ).all()
@@ -91,7 +91,6 @@ def list_meetings(session: Session = Depends(get_session)):
 
 @router.get("/{meeting_id}", response_model=Meeting)
 def get_meeting(meeting_id: UUID, session: Session = Depends(get_session)):
-    """Return a single meeting by ID."""
     meeting = session.get(Meeting, meeting_id)
     if not meeting:
         raise HTTPException(status_code=404, detail="Meeting not found")
@@ -145,7 +144,6 @@ async def upload_meeting(
 
 @router.get("/{meeting_id}/transcript")
 def get_transcript(meeting_id: UUID, session: Session = Depends(get_session)):
-    """Return all transcript segments for a meeting, with speaker info."""
     meeting = session.get(Meeting, meeting_id)
     if not meeting:
         raise HTTPException(status_code=404, detail="Meeting not found")
@@ -172,3 +170,47 @@ def get_transcript(meeting_id: UUID, session: Session = Depends(get_session)):
         }
         for s in segments
     ]   
+
+@router.get("/{meeting_id}/summary")
+def get_summary(meeting_id: UUID, session: Session = Depends(get_session)):
+    summary = session.get(Summary, meeting_id)
+    if not summary:
+        return {"text": ""}
+    return {"text": summary.text, "is_edited": summary.is_edited}
+
+
+@router.get("/{meeting_id}/decisions")
+def get_decisions(meeting_id: UUID, session: Session = Depends(get_session)):
+    rows = session.exec(
+        select(Decision).where(Decision.meeting_id == meeting_id)
+    ).all()
+    return [{"id": str(r.id), "text": r.text, "is_edited": r.is_edited} for r in rows]
+
+
+@router.get("/{meeting_id}/action-items")
+def get_action_items(meeting_id: UUID, session: Session = Depends(get_session)):
+    rows = session.exec(
+        select(ActionItem).where(ActionItem.meeting_id == meeting_id)
+    ).all()
+    return [
+        {
+            "id": str(r.id),
+            "task": r.task,
+            "owner": r.owner,
+            "deadline": r.deadline.isoformat() if r.deadline else None,
+            "status": r.status.value if hasattr(r.status, "value") else r.status,
+            "is_edited": r.is_edited,
+        }
+        for r in rows
+    ]
+
+
+@router.get("/{meeting_id}/open-questions")
+def get_open_questions(meeting_id: UUID, session: Session = Depends(get_session)):
+    rows = session.exec(
+        select(OpenQuestion).where(OpenQuestion.meeting_id == meeting_id)
+    ).all()
+    return [
+        {"id": str(r.id), "text": r.text, "is_resolved": r.is_resolved, "is_edited": r.is_edited}
+        for r in rows
+    ]

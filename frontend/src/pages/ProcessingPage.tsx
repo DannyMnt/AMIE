@@ -23,6 +23,7 @@ const PIPELINE_STAGES: Array<{ id: string; label: string }> = [
   { id: "diarization", label: "Identifying speakers (pyannote)" },
   { id: "merging", label: "Attributing segments to speakers" },
   { id: "persistence", label: "Saving transcript" },
+  { id: "extraction", label: "Extracting artefacts (Phi-3)" },
 ];
 
 type StageStatus = "pending" | "active" | "done" | "failed";
@@ -37,6 +38,7 @@ export function ProcessingPage() {
   const [error, setError] = useState<string | null>(null);
   const [isDone, setIsDone] = useState<boolean>(false);
   const [elapsedSeconds, setElapsedSeconds] = useState<number>(0);
+  
 
   useEffect(() => {
     if (isDone || error) return;
