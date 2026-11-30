@@ -19,7 +19,11 @@ import asyncio
 import json
 from models.artefacts import Decision, ActionItem, OpenQuestion
 from models.transcript import Summary
-
+import mimetypes
+from fastapi.responses import FileResponse
+from pathlib import Path
+from pydantic import BaseModel
+from pydantic import Field
 router = APIRouter(prefix="/meetings", tags=["meetings"])
 _event_queues: dict[UUID, asyncio.Queue] = {}
 
@@ -214,3 +218,37 @@ def get_open_questions(meeting_id: UUID, session: Session = Depends(get_session)
         {"id": str(r.id), "text": r.text, "is_resolved": r.is_resolved, "is_edited": r.is_edited}
         for r in rows
     ]
+
+@router.get("/{meeting_id}/audio")
+def get_audio(meeting_id: UUID, session: Session = Depends(get_session)):
+    meeting = session.get(Meeting, meeting_id)
+    if not meeting or not meeting.audio_path:
+        raise HTTPException(status_code=404, detail="Audio not found")
+    path = Path(meeting.audio_path)
+    if not path.exists():
+        raise HTTPException(status_code=404, detail="Audio file missing from disk")
+    mime, _ = mimetypes.guess_type(str(path))
+    return FileResponse(path, media_type=mime or "audio/mpeg", filename=path.name)
+
+class SpeakerRename(BaseModel):
+    from_: str = Field(alias="from")
+    to: str
+    model_config = {"populate_by_name": True}
+@router.patch("/{meeting_id}/speakers")
+def rename_speaker(
+    meeting_id: UUID,
+    payload: SpeakerRename,
+    session: Session = Depends(get_session),
+):
+    speaker = session.exec(
+        select(Speaker).where(
+            Speaker.meeting_id == meeting_id,
+            (Speaker.anonymous_label == payload.from_) | (Speaker.assigned_name == payload.from_),
+        )
+    ).first()
+    if not speaker:
+        raise HTTPException(status_code=404, detail=f"Speaker '{payload.from_}' not found")
+    speaker.assigned_name = payload.to
+    session.add(speaker)
+    session.commit()
+    return {"ok": True, "speaker_id": str(speaker.id), "assigned_name": speaker.assigned_name}

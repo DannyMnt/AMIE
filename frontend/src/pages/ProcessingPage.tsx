@@ -1,8 +1,5 @@
 import { useEffect, useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
-import { Card } from "@/components/ui/card";
-import { Button } from "@/components/ui/button";
-import { Check, Loader2, AlertCircle } from "lucide-react";
 
 const API_BASE = "http://127.0.0.1:8000";
 
@@ -17,13 +14,13 @@ interface ProcessingEvent {
   duration_s?: number;
 }
 
-const PIPELINE_STAGES: Array<{ id: string; label: string }> = [
-  { id: "init", label: "Starting pipeline" },
-  { id: "transcription", label: "Transcribing audio (Whisper)" },
-  { id: "diarization", label: "Identifying speakers (pyannote)" },
-  { id: "merging", label: "Attributing segments to speakers" },
-  { id: "persistence", label: "Saving transcript" },
-  { id: "extraction", label: "Extracting artefacts (Phi-3)" },
+const PIPELINE_STAGES: Array<{ id: string; label: string; sublabel?: string }> = [
+  { id: "init",          label: "Starting pipeline" },
+  { id: "transcription", label: "Transcription",         sublabel: "Whisper" },
+  { id: "diarization",   label: "Speaker diarization",   sublabel: "pyannote.audio" },
+  { id: "merging",       label: "Attribute segments to speakers" },
+  { id: "persistence",   label: "Save transcript" },
+  { id: "extraction",    label: "Extract artefacts",     sublabel: "Phi-3 Mini" },
 ];
 
 type StageStatus = "pending" | "active" | "done" | "failed";
@@ -38,7 +35,6 @@ export function ProcessingPage() {
   const [error, setError] = useState<string | null>(null);
   const [isDone, setIsDone] = useState<boolean>(false);
   const [elapsedSeconds, setElapsedSeconds] = useState<number>(0);
-  
 
   useEffect(() => {
     if (isDone || error) return;
@@ -46,108 +42,82 @@ export function ProcessingPage() {
     return () => clearInterval(interval);
   }, [isDone, error]);
 
-useEffect(() => {
-  if (!meetingId) return;
-  let cancelled = false;
-  let events: EventSource | null = null;
-  let reconnectAttempts = 0;
-  let pollInterval: ReturnType<typeof setInterval> | null = null;
+  useEffect(() => {
+    if (!meetingId) return;
+    let cancelled = false;
+    let events: EventSource | null = null;
+    let reconnectAttempts = 0;
+    let pollInterval: ReturnType<typeof setInterval> | null = null;
 
-  const handleEvent = (data: ProcessingEvent) => {
-    // Ignore keepalive events for the UI
-    if (data.stage === "keepalive") return;
+    const handleEvent = (data: ProcessingEvent) => {
+      if (data.stage === "keepalive") return;
+      if (data.stage && data.stage !== "reconnected") setCurrentStage(data.stage);
+      if (typeof data.progress === "number") setProgress(data.progress);
+      if (data.message) setMessage(data.message);
 
-    if (data.stage && data.stage !== "reconnected") setCurrentStage(data.stage);
-    if (typeof data.progress === "number") setProgress(data.progress);
-    if (data.message) setMessage(data.message);
+      if (data.status === "ready") {
+        cleanup();
+        setIsDone(true);
+        setTimeout(() => navigate(`/confirm-speakers/${meetingId}`), 800);
+      } else if (data.status === "failed") {
+        cleanup();
+        setError(data.error ?? "Processing failed");
+      }
+    };
 
-    if (data.status === "ready") {
-      cleanup();
-      setIsDone(true);
-      setTimeout(() => navigate(`/review/${meetingId}`), 800);
-    } else if (data.status === "failed") {
-      cleanup();
-      setError(data.error ?? "Processing failed");
-    }
-  };
+    const cleanup = () => {
+      cancelled = true;
+      if (events) { events.close(); events = null; }
+      if (pollInterval) { clearInterval(pollInterval); pollInterval = null; }
+    };
 
-  const cleanup = () => {
-    cancelled = true;
-    if (events) {
-      events.close();
-      events = null;
-    }
-    if (pollInterval) {
-      clearInterval(pollInterval);
-      pollInterval = null;
-    }
-  };
+    const startPollingFallback = () => {
+      pollInterval = setInterval(async () => {
+        if (cancelled) return;
+        try {
+          const res = await fetch(`${API_BASE}/meetings/${meetingId}`);
+          if (!res.ok) return;
+          const meeting = await res.json();
+          if (meeting.status === "ready") {
+            cleanup();
+            setIsDone(true);
+            setTimeout(() => navigate(`/confirm-speakers/${meetingId}`), 800);
+          } else if (meeting.status === "failed") {
+            cleanup();
+            setError(meeting.error_message ?? "Processing failed");
+          }
+        } catch { /* keep trying */ }
+      }, 3000);
+    };
 
-  const startPollingFallback = () => {
-    console.log("Falling back to polling");
-    pollInterval = setInterval(async () => {
+    const connect = () => {
       if (cancelled) return;
-      try {
-        const res = await fetch(`${API_BASE}/meetings/${meetingId}`);
-        if (!res.ok) return;
-        const meeting = await res.json();
-        if (meeting.status === "ready") {
-          cleanup();
-          setIsDone(true);
-          setTimeout(() => navigate(`/review/${meetingId}`), 800);
-        } else if (meeting.status === "failed") {
-          cleanup();
-          setError(meeting.error_message ?? "Processing failed");
+      events = new EventSource(`${API_BASE}/meetings/${meetingId}/events`);
+      events.onopen = () => { reconnectAttempts = 0; };
+      events.onmessage = (e) => {
+        try { handleEvent(JSON.parse(e.data)); }
+        catch (err: unknown) { console.error("Failed to parse SSE event:", err); }
+      };
+      events.onerror = () => {
+        if (cancelled) return;
+        events?.close();
+        events = null;
+        reconnectAttempts++;
+        if (reconnectAttempts < 3) {
+          const delay = Math.pow(2, reconnectAttempts - 1) * 1000;
+          setTimeout(connect, delay);
+        } else {
+          startPollingFallback();
         }
-      } catch {
-        // Keep trying — polling is resilient
-      }
-    }, 3000);
-  };
-
-  const connect = () => {
-    if (cancelled) return;
-    events = new EventSource(`${API_BASE}/meetings/${meetingId}/events`);
-
-    events.onopen = () => {
-      reconnectAttempts = 0;
+      };
     };
 
-    events.onmessage = (e) => {
-      try {
-        handleEvent(JSON.parse(e.data));
-      } catch (err: unknown) {
-        console.error("Failed to parse SSE event:", err);
-      }
-    };
-
-    events.onerror = () => {
-      if (cancelled) return;
-      events?.close();
-      events = null;
-
-      reconnectAttempts++;
-      if (reconnectAttempts < 3) {
-        // Exponential backoff: 1s, 2s, 4s
-        const delay = Math.pow(2, reconnectAttempts - 1) * 1000;
-        console.log(`SSE disconnected, reconnecting in ${delay}ms (attempt ${reconnectAttempts})`);
-        setTimeout(connect, delay);
-      } else {
-        console.log("SSE reconnection failed — falling back to polling");
-        startPollingFallback();
-      }
-    };
-  };
-
-  connect();
-
-  return cleanup;
-}, [meetingId, navigate]);
+    connect();
+    return cleanup;
+  }, [meetingId, navigate]);
 
   const stageStatus = (stageId: string): StageStatus => {
-    if (error) {
-      return stageId === currentStage ? "failed" : "pending";
-    }
+    if (error) return stageId === currentStage ? "failed" : "pending";
     const currentIndex = PIPELINE_STAGES.findIndex((s) => s.id === currentStage);
     const stageIndex = PIPELINE_STAGES.findIndex((s) => s.id === stageId);
     if (isDone) return "done";
@@ -162,126 +132,144 @@ useEffect(() => {
     return `${mins}:${secs.toString().padStart(2, "0")}`;
   };
 
+  const pct = Math.round(progress * 100);
+
   return (
-    <div className="p-8 max-w-5xl">
-      <h1 className="text-2xl font-semibold">Processing meeting</h1>
-      <p className="text-sm text-muted-foreground mt-1">
+    <div
+      className="min-h-full pt-14 pb-10 font-[-apple-system,'SF_Pro_Text',system-ui,sans-serif]"
+      style={{ background: "linear-gradient(to bottom, #F5F5F7, #EDEDF0)" }}
+    >
+     <div className="mx-auto max-w-[920px] px-8">
+      <h1 className="text-[34px] font-semibold tracking-tight leading-tight text-[#1D1D1F]">
+        Processing meeting
+      </h1>
+      <p className="mt-1 text-[15px] text-[#6E6E73]">
         Keep this window open while AMIE processes your recording.
       </p>
 
-      <Card className="mt-6 p-6">
-        <div className="flex items-start justify-between">
-          <div>
-            <p className="text-sm text-muted-foreground">Status</p>
-            <p className="text-lg font-medium mt-1 capitalize">
-              {error ? "Failed" : isDone ? "Complete" : message}
-            </p>
+      <div className="mt-8 bg-white rounded-2xl p-6 flex items-start gap-6
+                      shadow-[0_4px_12px_rgba(0,0,0,0.06),0_1px_2px_rgba(0,0,0,0.04)]">
+        <div className="flex-1">
+          <div className="text-[12px] text-[#86868B]">Status</div>
+          <div className="text-[17px] font-semibold mt-1 text-[#1D1D1F]">
+            {error ? "Failed" : isDone ? "Complete" : (PIPELINE_STAGES.find(s => s.id === currentStage)?.label ?? "Starting")}
           </div>
-          <div className="text-right">
-            <p className="text-sm text-muted-foreground">Elapsed</p>
-            <p className="text-2xl font-mono mt-1 tabular-nums">
-              {formatTime(elapsedSeconds)}
-            </p>
-          </div>
+          <div className="text-[13px] text-[#6E6E73] mt-1">{message}</div>
         </div>
-
-        {!error && (
-          <div className="mt-5">
-            <div className="h-2 bg-accent rounded-full overflow-hidden">
-              <div
-                className="h-2 bg-primary rounded-full transition-all duration-500"
-                style={{ width: `${Math.max(progress * 100, 5)}%` }}
-              />
-            </div>
-            <p className="text-xs text-muted-foreground mt-2">
-              {Math.round(progress * 100)}% complete
-            </p>
+        <div className="text-right">
+          <div className="text-[12px] text-[#86868B]">Elapsed</div>
+          <div
+            className="text-[26px] font-semibold tabular-nums mt-0.5 text-[#1D1D1F]"
+            style={{ fontFamily: "'SF Mono', ui-monospace, Menlo, monospace" }}
+          >
+            {formatTime(elapsedSeconds)}
           </div>
-        )}
-      </Card>
+          <div className="text-[12px] text-[#86868B]">{pct}% complete</div>
+        </div>
+      </div>
 
-      <Card className="mt-4 p-6">
-        <h2 className="text-sm font-semibold text-muted-foreground tracking-wide uppercase">
-          Pipeline stages
-        </h2>
-        <div className="mt-4 space-y-3">
+      {!error && (
+        <div className="mt-4 h-1.5 rounded-full overflow-hidden" style={{ background: "#E5E5EA" }}>
+          <div
+            className="h-full rounded-full transition-[width] duration-500 ease-out"
+            style={{
+              width: `${Math.max(pct, 5)}%`,
+              background: "linear-gradient(to right, #0A84FF, #5E5CE6)",
+            }}
+          />
+        </div>
+      )}
+
+      <div className="mt-6 bg-white rounded-2xl p-6
+                      shadow-[0_4px_12px_rgba(0,0,0,0.06),0_1px_2px_rgba(0,0,0,0.04)]">
+        <div className="text-[11px] font-medium tracking-wider uppercase text-[#86868B]">
+          Pipeline
+        </div>
+        <div className="mt-3 divide-y divide-black/[0.04]">
           {PIPELINE_STAGES.map((stage) => {
             const status = stageStatus(stage.id);
             return (
-              <div key={stage.id} className="flex items-center gap-3">
-                <StageIcon status={status} />
-                <span
-                  className={`text-sm ${
-                    status === "done"
-                      ? "text-foreground"
-                      : status === "active"
-                        ? "text-foreground font-medium"
-                        : status === "failed"
-                          ? "text-destructive"
-                          : "text-muted-foreground"
-                  }`}
-                >
-                  {stage.label}
-                </span>
-                {status === "active" && message && (
-                  <span className="text-xs text-muted-foreground ml-auto">
-                    {message}
+              <div key={stage.id} className="flex items-center py-3">
+                <StageDot status={status} />
+                <div className="ml-3 flex-1 flex items-center gap-3">
+                  <span className={`text-[14px] font-semibold ${status === "pending" ? "text-[#86868B]" : status === "failed" ? "text-[#FF3B30]" : "text-[#1D1D1F]"}`}>
+                    {stage.label}
                   </span>
-                )}
+                  {stage.sublabel && (
+                    <span className="text-[12px] text-[#86868B]">{stage.sublabel}</span>
+                  )}
+                </div>
+                <div className="text-[12px] text-right">
+                  {status === "done" && <span className="text-[#86868B]">Completed</span>}
+                  {status === "active" && <span className="text-[#0A84FF] font-medium">In progress</span>}
+                  {status === "pending" && <span className="text-[#C7C7CC]">Pending</span>}
+                  {status === "failed" && <span className="text-[#FF3B30] font-medium">Failed</span>}
+                </div>
               </div>
             );
           })}
         </div>
-      </Card>
+      </div>
 
       {error && (
-        <Card className="mt-4 p-6 border-destructive">
+        <div className="mt-6 bg-white rounded-2xl p-6 border border-[#FF3B30]/40
+                        shadow-[0_4px_12px_rgba(255,59,48,0.08)]">
           <div className="flex items-start gap-3">
-            <AlertCircle className="h-5 w-5 text-destructive shrink-0 mt-0.5" />
+            <div className="w-6 h-6 rounded-full flex items-center justify-center flex-shrink-0 mt-0.5"
+                 style={{ background: "#FDE2E2" }}>
+              <span className="text-[14px] font-bold text-[#FF3B30]">!</span>
+            </div>
             <div className="flex-1">
-              <p className="font-medium text-destructive">Processing failed</p>
-              <p className="text-sm mt-1">{error}</p>
+              <p className="font-semibold text-[#FF3B30]">Processing failed</p>
+              <p className="text-[13px] mt-1 text-[#1D1D1F]">{error}</p>
             </div>
           </div>
-          <div className="mt-5 flex gap-3">
-            <Button variant="outline" onClick={() => navigate("/upload")}>
+          <div className="mt-5">
+            <button
+              onClick={() => navigate("/upload")}
+              className="h-9 px-4 rounded-full bg-white border border-[#D1D1D6] text-[13px] font-medium text-[#1D1D1F] hover:bg-[#F5F5F7] transition-colors"
+            >
               Try another file
-            </Button>
+            </button>
           </div>
-        </Card>
+        </div>
       )}
 
-      <div className="mt-6 flex items-center gap-2 text-xs text-muted-foreground">
-        <div className="h-2 w-2 rounded-full bg-green-500" />
+      <div className="mt-8 inline-flex items-center gap-2.5 text-[12px] text-[#86868B]">
+        <div className="w-2 h-2 rounded-full" style={{ background: "#30D158" }} />
         All processing stays on your device
       </div>
+     </div>
     </div>
   );
 }
 
-function StageIcon({ status }: { status: StageStatus }) {
+function StageDot({ status }: { status: StageStatus }) {
   if (status === "done") {
     return (
-      <div className="h-6 w-6 rounded-full bg-green-500 flex items-center justify-center shrink-0">
-        <Check className="h-3.5 w-3.5 text-white" />
+      <div className="w-7 h-7 rounded-full flex items-center justify-center" style={{ background: "#30D158" }}>
+        <svg width="14" height="14" viewBox="0 0 16 16" fill="none">
+          <polyline points="4,8 7,11 12,5" stroke="white" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" />
+        </svg>
       </div>
     );
   }
   if (status === "active") {
     return (
-      <div className="h-6 w-6 rounded-full border-2 border-primary flex items-center justify-center shrink-0">
-        <Loader2 className="h-3.5 w-3.5 text-primary animate-spin" />
+      <div
+        className="w-7 h-7 rounded-full border-[2.4px] flex items-center justify-center animate-pulse"
+        style={{ borderColor: "#0A84FF" }}
+      >
+        <div className="w-2 h-2 rounded-full" style={{ background: "#0A84FF" }} />
       </div>
     );
   }
   if (status === "failed") {
     return (
-      <div className="h-6 w-6 rounded-full border-2 border-destructive flex items-center justify-center shrink-0">
-        <AlertCircle className="h-3.5 w-3.5 text-destructive" />
+      <div className="w-7 h-7 rounded-full border-[2.4px] flex items-center justify-center" style={{ borderColor: "#FF3B30" }}>
+        <span className="text-[13px] font-bold text-[#FF3B30]">!</span>
       </div>
     );
   }
-  return (
-    <div className="h-6 w-6 rounded-full border-2 border-input shrink-0" />
-  );
+  return <div className="w-7 h-7 rounded-full border-2" style={{ borderColor: "#D1D1D6" }} />;
 }
