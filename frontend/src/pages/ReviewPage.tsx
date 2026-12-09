@@ -3,13 +3,14 @@ import { useNavigate, useParams } from "react-router-dom";
 import { API_BASE, formatDate, formatDuration, mutate } from "./review/Helpers";
 import type {
   ActionItem, Decision, Meeting, OpenQuestion, Section, Segment, Summary,
-} from "./review/types";
+} from "./review/Types";
 import { SummaryView }       from "./review/SummaryView";
 import { TranscriptView }    from "./review/TranscriptView";
 import { DecisionsView }     from "./review/DecisionsView";
 import { ActionItemsView }   from "./review/ActionItemsView";
 import { OpenQuestionsView } from "./review/OpenQuestionsView";
 import { SpeakersView }      from "./review/SpeakersView";
+import { ExportDialog }      from "./review/ExportDialog";
 
 export function ReviewPage() {
   const { meetingId } = useParams<{ meetingId: string }>();
@@ -24,6 +25,7 @@ export function ReviewPage() {
   const [speakers, setSpeakers] = useState<string[]>([]);
   const [activeSection, setActiveSection] = useState<Section>("summary");
   const [error, setError] = useState<string | null>(null);
+  const [exportOpen, setExportOpen] = useState(false);
 
   useEffect(() => {
     if (!meetingId) return;
@@ -184,6 +186,7 @@ export function ReviewPage() {
               New meeting
             </button>
             <button
+              onClick={() => setExportOpen(true)}
               className="h-10 px-5 rounded-xl text-white text-[14px] font-semibold tracking-tight shadow-[0_2px_8px_rgba(10,132,255,0.3)] active:scale-[0.98] transition-transform"
               style={{ background: "linear-gradient(to bottom, #0A84FF, #007AFF)" }}
             >
@@ -199,6 +202,14 @@ export function ReviewPage() {
         {activeSection === "open_questions" && <OpenQuestionsView questions={openQuestions} onUpdate={updateQuestion} onDelete={deleteQuestion} />}
         {activeSection === "speakers"       && <SpeakersView speakers={speakers} onRename={renameSpeaker} />}
       </main>
+
+      {exportOpen && meetingId && (
+        <ExportDialog
+          meetingId={meetingId}
+          filename={meeting.filename}
+          onClose={() => setExportOpen(false)}
+        />
+      )}
     </div>
   );
 }

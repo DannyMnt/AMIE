@@ -8,7 +8,7 @@ import ollama
 from loguru import logger
 
 
-DEFAULT_MODEL = "phi3"
+DEFAULT_MODEL = "qwen2.5:7b"
 DEFAULT_OPTIONS = {
     "temperature": 0.1,
     "num_predict": 2000,
@@ -27,7 +27,7 @@ def generate_json(
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_prompt},
         ],
-        format="json",   # ask Ollama to constrain to JSON output
+        format="json",
         options=DEFAULT_OPTIONS,
     )
     content = response["message"]["content"].strip()
