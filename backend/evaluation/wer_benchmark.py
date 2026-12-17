@@ -12,14 +12,13 @@ from jiwer import wer
 from tqdm import tqdm
 normalizer = EnglishTextNormalizer()
 
-# ---- Config ----
 MODELS_TO_TEST = ["small", "large-v3", "large-v3-turbo"]
-NUM_CLIPS = 50               # increase once you trust the script
-MIN_CLIP_SECONDS = 5.0       # skip very short clips (Whisper hallucination risk)
+NUM_CLIPS = 50 
+MIN_CLIP_SECONDS = 5.0
 MIN_REFERENCE_WORDS = 5
 LANGUAGE = "en"
-BEAM_SIZE = 5                # higher = better but slower
-COMPUTE_TYPE = "int8"        # best for CPU
+BEAM_SIZE = 5
+COMPUTE_TYPE = "int8"
 OUTPUT_DIR = Path(__file__).parent / "results"
 OUTPUT_DIR.mkdir(exist_ok=True)
 
@@ -81,7 +80,7 @@ def benchmark_model(model_name, clips):
         ref_norm = normalizer(clip["reference"])
         hyp_norm = normalizer(hypothesis)
         clip_wer = wer(ref_norm, hyp_norm) if ref_norm.strip() else 0.0
-        rtf = elapsed / clip["duration_s"]   # real-time factor
+        rtf = elapsed / clip["duration_s"]
         results.append({
             "model": model_name,
             "duration_s": clip["duration_s"],
@@ -107,7 +106,6 @@ def main():
 
     df = pd.DataFrame(all_results)
 
-    # Aggregate per model
     summary = df.groupby("model").agg(
         clips=("wer", "count"),
         mean_wer=("wer", "mean"),
@@ -120,7 +118,6 @@ def main():
     print("\n=== Summary ===")
     print(summary)
 
-    # Save per-clip and summary CSVs
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     per_clip_path = OUTPUT_DIR / f"wer_per_clip_{timestamp}.csv"
     summary_path = OUTPUT_DIR / f"wer_summary_{timestamp}.csv"

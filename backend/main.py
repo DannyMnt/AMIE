@@ -1,8 +1,6 @@
 import os
 import platform
-import warnings
 from pathlib import Path
-
 
 _BUNDLED_PYANNOTE_DIR = Path(__file__).parent / "models" / "pyannote"
 if _BUNDLED_PYANNOTE_DIR.exists():
@@ -14,6 +12,21 @@ if platform.system() == "Darwin" and platform.machine() == "x86_64":
     os.environ["KMP_DUPLICATE_LIB_OK"] = "TRUE"
     os.environ["OBJC_DISABLE_INITIALIZE_FORK_SAFETY"] = "YES"
 
+import asyncio
+import shutil
+import subprocess
+import warnings
+from contextlib import asynccontextmanager
+
+import httpx
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+from loguru import logger
+from sqlmodel import Session, select
+
+from api import health, meetings
+from db.session import engine, init_db
+
 warnings.filterwarnings(
     "ignore",
     message="The MPEG_LAYER_III subtype is unknown to TorchAudio.*",
@@ -23,33 +36,58 @@ warnings.filterwarnings(
     message=r"std\(\): degrees of freedom is <= 0.*",
 )
 
-from contextlib import asynccontextmanager
+OLLAMA_URL = "http://127.0.0.1:11434"
+_ollama_process: subprocess.Popen | None = None
 
-from fastapi import FastAPI
-from fastapi.middleware.cors import CORSMiddleware
-from loguru import logger
-from sqlmodel import Session, select
 
-from db.session import init_db, engine
-from api import meetings, health
+async def _ollama_reachable() -> bool:
+    try:
+        async with httpx.AsyncClient(timeout=2.0) as c:
+            return (await c.get(f"{OLLAMA_URL}/api/tags")).status_code == 200
+    except Exception:
+        return False
 
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    logger.info("Starting AMIE backend")
 
-    init_db()
-    logger.info("Database initialised")
+async def _start_ollama() -> None:
+    global _ollama_process
+    if await _ollama_reachable():
+        return
 
-    logger.info("Preloading pyannote pipeline…")
-    from services.diarization import _load_pipeline, DEFAULT_MODEL
-    _load_pipeline(DEFAULT_MODEL)
-    logger.info("Pyannote pipeline preloaded")
+    binary = shutil.which("ollama")
+    if binary is None:
+        for candidate in ("/usr/local/bin/ollama", "/opt/homebrew/bin/ollama"):
+            if Path(candidate).is_file() and os.access(candidate, os.X_OK):
+                binary = candidate
+                break
+    if binary is None:
+        raise RuntimeError(
+            "Could not find the 'ollama' binary. Install Ollama from "
+            "https://ollama.com and make sure it is on PATH."
+        )
 
-    _recover_stuck_meetings()
+    _ollama_process = subprocess.Popen(
+        [binary, "serve"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
 
-    yield
+    for _ in range(30):
+        await asyncio.sleep(0.5)
+        if await _ollama_reachable():
+            return
+    raise RuntimeError("Ollama did not become reachable within 15 seconds.")
 
-    logger.info("Shutting down AMIE backend")
+
+def _stop_ollama() -> None:
+    global _ollama_process
+    if _ollama_process is None:
+        return
+    _ollama_process.terminate()
+    try:
+        _ollama_process.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        _ollama_process.kill()
+    _ollama_process = None
 
 
 def _recover_stuck_meetings() -> None:
@@ -62,14 +100,37 @@ def _recover_stuck_meetings() -> None:
         if not stale:
             return
         logger.warning(
-            f"Recovering {len(stale)} stale meeting(s) marked as 'processing' "
-            f"from a prior run"
+            f"Recovering {len(stale)} stale meeting(s) marked as 'processing' from a prior run"
         )
         for m in stale:
             m.status = MeetingStatus.FAILED
             m.error_message = "Processing was interrupted by backend restart"
             session.add(m)
         session.commit()
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    logger.info("Starting AMIE backend")
+
+    await _start_ollama()
+    logger.info("Ollama ready")
+
+    init_db()
+    logger.info("Database initialised")
+
+    logger.info("Preloading pyannote pipeline…")
+    from services.diarization import DEFAULT_MODEL, _load_pipeline
+    _load_pipeline(DEFAULT_MODEL)
+    logger.info("Pyannote pipeline preloaded")
+
+    _recover_stuck_meetings()
+
+    yield
+
+    logger.info("Shutting down AMIE backend")
+    _stop_ollama()
+
 
 app = FastAPI(
     title="AMIE API",
@@ -88,6 +149,7 @@ app.add_middleware(
 
 app.include_router(health.router)
 app.include_router(meetings.router)
+
 
 if __name__ == "__main__":
     import uvicorn

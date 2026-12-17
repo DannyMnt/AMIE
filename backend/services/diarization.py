@@ -11,9 +11,7 @@ from pyannote.audio import Pipeline
 from pyannote.audio.pipelines.utils.hook import ProgressHook
 from pydantic import BaseModel
 
-
 DEFAULT_MODEL = "pyannote/speaker-diarization-3.1"
-
 
 class SpeakerTurn(BaseModel):
     start_time: float

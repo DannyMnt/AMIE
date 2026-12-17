@@ -4,7 +4,21 @@ export type Section =
   | "decisions"
   | "action_items"
   | "open_questions"
-  | "speakers";
+  | "speakers"
+  | "pii";
+
+export type PIIAction = "pending" | "keep" | "redact" | "mark_reviewed";
+
+export interface PIIFlag {
+  id: string;
+  source: string;
+  entity_type: string;
+  detected_text: string;
+  start_offset: number;
+  end_offset: number;
+  confidence: number;
+  user_action: PIIAction;
+}
 
 export interface Meeting {
   id: string;

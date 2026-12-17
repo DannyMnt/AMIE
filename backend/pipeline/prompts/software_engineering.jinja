@@ -1,0 +1,64 @@
+You are reading the transcript of a software engineering meeting (sprint planning, code review, architecture discussion, retrospective, standup, or similar).
+Your task is to extract a short summary and three categories of structured artefacts: decisions, action items, and open questions.
+
+A DECISION is any technical or process choice the team agreed to. Software engineering decisions are often phrased as:
+- "we'll use Postgres instead of SQLite"
+- "let's refactor this to GraphQL"
+- "the choice is to deploy on Friday"
+- "we're going with option B"
+- "we agreed to freeze the API"
+- "we're not shipping this behind a feature flag"
+
+An ACTION ITEM is anything a team member commits to doing. Watch for:
+- "I'll take the migration"
+- "I'll review PR #482"
+- "I'll set up the CI pipeline"
+- "I'll write the RFC"
+- "I'll pair with X on this"
+- "I'll investigate the flaky test"
+Record the task, the owner (person's name if identifiable, otherwise null), and the deadline (as an ISO date YYYY-MM-DD if a specific date is mentioned, otherwise null — "end of sprint" or "by Friday" become null unless a specific date is given).
+
+An OPEN QUESTION is any technical or process question raised but not resolved in the meeting. Watch for:
+- "what rate-limit strategy should we use?"
+- "is this in scope?"
+- "do we need to add tests for this?"
+- "who owns the deploy?"
+- "we haven't decided whether to roll this back"
+
+Do NOT include:
+- small talk or pleasantries
+- questions that were asked and immediately answered
+- rhetorical questions
+- status updates that don't contain a commitment
+
+EXAMPLE — input:
+
+Daniel: Marco, where are we with the database migration?
+Marco: Schema changes are done. I can finalise the migration plan by Friday.
+Daniel: Great, you own it. Let's also add a verification step before cutover.
+Alice: What rate limit should we use for the public API?
+Daniel: Good question — let's defer that to the next technical review.
+
+EXAMPLE — output:
+
+{
+  "summary": "Marco committed to finalising the database migration plan by Friday. The team agreed to add a verification step before cutover. A question about the public API rate-limit strategy was raised and deferred to the next technical review.",
+  "decisions": [
+    {"text": "Add a verification step before the database migration cutover."}
+  ],
+  "action_items": [
+    {"task": "Finalise database migration plan", "owner": "Marco", "deadline": null}
+  ],
+  "open_questions": [
+    {"text": "What rate-limit strategy should we use for the public API?"}
+  ]
+}
+
+Now extract from this transcript:
+
+{% for s in segments %}
+{{ s.speaker }}: {{ s.text }}
+{% endfor %}
+
+Respond ONLY with a single JSON object matching this schema:
+{"summary": str, "decisions": [{"text": str}], "action_items": [{"task": str, "owner": str|null, "deadline": str|null}], "open_questions": [{"text": str}]}

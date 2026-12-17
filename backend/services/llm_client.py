@@ -1,6 +1,3 @@
-"""
-Ollama-based local LLM client.
-"""
 import json
 from typing import Any
 
@@ -13,7 +10,6 @@ DEFAULT_OPTIONS = {
     "temperature": 0.1,
     "num_predict": 2000,
 }
-
 
 def generate_json(
     system_prompt: str,

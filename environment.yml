@@ -1,0 +1,13 @@
+name: amie-v2
+channels:
+  - conda-forge
+dependencies:
+  - python=3.11
+  - pytorch
+  - torchaudio
+  - numpy
+  - llvm-openmp
+  - sentencepiece
+  - pip
+  - pip:
+      - -r backend/requirements.txt

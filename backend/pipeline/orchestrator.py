@@ -1,34 +1,25 @@
-from __future__ import annotations
-
 import asyncio
 import time
 from datetime import datetime, timezone
 from pathlib import Path
 from uuid import UUID, uuid4
 
-from requests import session
-
-from models import meeting
 from loguru import logger
 from sqlmodel import Session
 
 from db.session import engine
+from models.artefacts import ActionItem, Decision, OpenQuestion
 from models.meeting import Meeting, MeetingStatus
-from models.speaker import Speaker, NameSource
-from models.transcript import TranscriptSegment
-from pipeline.merge import merge, AttributedSegmentDTO
-from services.transcription import transcribe_file, TranscriptSegmentDTO
-from services.diarization import diarize_file, SpeakerTurn
-from pipeline.extract import extract_artefacts, ExtractionResult
-from models.artefacts import Decision, ActionItem, OpenQuestion
-from models.transcript import Summary
+from models.speaker import NameSource, Speaker
+from models.transcript import Summary, TranscriptSegment
+from pipeline.extract import ExtractionResult, extract_artefacts
+from pipeline.merge import AttributedSegmentDTO, merge
+from services.diarization import SpeakerTurn, diarize_file
+from services.pii_scanner import scan_text
+from services.transcription import TranscriptSegmentDTO, transcribe_file
+from models.pii import PIISource
 
 def _safe_push_event(meeting_id: UUID, event: dict) -> None:
-    """
-    Push an event to the SSE queue without crashing the orchestrator if the
-    SSE infrastructure isn't available (e.g. in tests or if the module
-    hasn't been imported yet).
-    """
     try:
         from api.meetings import push_event
         try:
@@ -42,7 +33,8 @@ def _safe_push_event(meeting_id: UUID, event: dict) -> None:
     except Exception as e:
         logger.debug(f"Could not push event for meeting {meeting_id}: {e}")
 
-def _run_transcription(meeting: Meeting) -> list:
+
+def _run_transcription(meeting: Meeting) -> list[TranscriptSegmentDTO]:
     logger.info(f"[{meeting.id}] Stage: transcription")
     _safe_push_event(meeting.id, {
         "status": "processing",
@@ -50,15 +42,15 @@ def _run_transcription(meeting: Meeting) -> list:
         "progress": 0.1,
         "message": "Transcribing audio…",
     })
-    audio_path = Path(meeting.audio_path)
-    segments = transcribe_file(audio_path)
+    segments = transcribe_file(Path(meeting.audio_path))
     logger.info(f"[{meeting.id}] Transcription produced {len(segments)} segments")
     return segments
+
 
 def _run_diarization(meeting: Meeting) -> list[SpeakerTurn]:
     logger.info(f"[{meeting.id}] Stage: diarization")
     _safe_push_event(meeting.id, {
-        "status": "processing", 
+        "status": "processing",
         "stage": "diarization",
         "progress": 0.5,
         "message": "Identifying speakers…",
@@ -67,6 +59,7 @@ def _run_diarization(meeting: Meeting) -> list[SpeakerTurn]:
     logger.info(f"[{meeting.id}] Diarization produced {len(turns)} turns")
     return turns
 
+
 def _run_merge(
     meeting: Meeting,
     segments: list[TranscriptSegmentDTO],
@@ -74,35 +67,39 @@ def _run_merge(
 ) -> list[AttributedSegmentDTO]:
     logger.info(f"[{meeting.id}] Stage: merging")
     _safe_push_event(meeting.id, {
-        "status": "processing", 
+        "status": "processing",
         "stage": "merging",
-        "progress": 0.75, 
+        "progress": 0.75,
         "message": "Attributing segments to speakers…",
     })
-    attributed = merge(segments, turns)
-    return attributed
+    return merge(segments, turns)
+
 
 def _run_extraction(
     meeting: Meeting,
-    attributed: list,
+    attributed: list[AttributedSegmentDTO],
 ) -> ExtractionResult:
     logger.info(f"[{meeting.id}] Stage: extraction")
     _safe_push_event(meeting.id, {
-        "status": "processing", "stage": "extraction",
-        "progress": 0.85, "message": "Extracting artefacts with local LLM…",
+        "status": "processing",
+        "stage": "extraction",
+        "progress": 0.85,
+        "message": "Extracting artefacts with local LLM…",
     })
     return extract_artefacts(attributed, domain_preset=meeting.domain_preset.value)
+
 
 def _persist(
     session: Session,
     meeting: Meeting,
     attributed: list[AttributedSegmentDTO],
 ) -> None:
-    """Create Speaker rows (one per detected speaker) and TranscriptSegment rows."""
     logger.info(f"[{meeting.id}] Stage: persistence")
     _safe_push_event(meeting.id, {
-        "status": "processing", "stage": "persistence",
-        "progress": 0.9, "message": "Saving transcript and speakers…",
+        "status": "processing",
+        "stage": "persistence",
+        "progress": 0.9,
+        "message": "Saving transcript and speakers…",
     })
 
     distinct_labels = sorted({seg.speaker_label for seg in attributed})
@@ -131,6 +128,7 @@ def _persist(
             is_edited=False,
         ))
 
+
 def _persist_artefacts(
     session: Session,
     meeting: Meeting,
@@ -139,12 +137,11 @@ def _persist_artefacts(
     logger.info(f"[{meeting.id}] Persisting extracted artefacts")
 
     if extraction.summary:
-        summary_row = Summary(
+        session.add(Summary(
             meeting_id=meeting.id,
             text=extraction.summary,
             is_edited=False,
-        )
-        session.add(summary_row)
+        ))
 
     for d in extraction.decisions:
         session.add(Decision(
@@ -179,6 +176,33 @@ def _persist_artefacts(
             is_edited=False,
         ))
 
+
+def _scan_for_pii(
+    session: Session,
+    meeting_id: UUID,
+    extraction: ExtractionResult,
+) -> int:
+    count = 0
+    if extraction.summary:
+        for f in scan_text(meeting_id, PIISource.SUMMARY, extraction.summary):
+            session.add(f)
+            count += 1
+    for d in extraction.decisions:
+        for f in scan_text(meeting_id, PIISource.DECISION, d.text):
+            session.add(f)
+            count += 1
+    for a in extraction.action_items:
+        combined = f"{a.task or ''} {a.owner or ''}".strip()
+        for f in scan_text(meeting_id, PIISource.ACTION_ITEM, combined):
+            session.add(f)
+            count += 1
+    for q in extraction.open_questions:
+        for f in scan_text(meeting_id, PIISource.OPEN_QUESTION, q.text):
+            session.add(f)
+            count += 1
+    return count
+
+
 def process_meeting(meeting_id: UUID) -> None:
     logger.info(f"[{meeting_id}] Pipeline started")
     started_at = time.perf_counter()
@@ -195,8 +219,10 @@ def process_meeting(meeting_id: UUID) -> None:
         session.refresh(meeting)
 
         _safe_push_event(meeting_id, {
-            "status": "processing", "stage": "init",
-            "progress": 0.0, "message": "Starting pipeline…",
+            "status": "processing",
+            "stage": "init",
+            "progress": 0.0,
+            "message": "Starting pipeline…",
         })
 
         try:
@@ -208,13 +234,20 @@ def process_meeting(meeting_id: UUID) -> None:
                 )
 
             turns = _run_diarization(meeting)
-
             attributed = _run_merge(meeting, segments, turns)
-
             _persist(session, meeting, attributed)
 
             extraction = _run_extraction(meeting, attributed)
             _persist_artefacts(session, meeting, extraction)
+
+            _safe_push_event(meeting_id, {
+                "status": "processing",
+                "stage": "pii_scan",
+                "progress": 0.95,
+                "message": "Scanning for sensitive information…",
+            })
+            flag_count = _scan_for_pii(session, meeting.id, extraction)
+            logger.info(f"[{meeting_id}] PII scan: {flag_count} flags")
 
             meeting.status = MeetingStatus.READY
             meeting.processed_at = datetime.now(timezone.utc)
@@ -222,7 +255,8 @@ def process_meeting(meeting_id: UUID) -> None:
             meeting.models_used = {
                 "whisper": "small",
                 "diarization": "pyannote/speaker-diarization-3.1",
-                "llm": "phi3",
+                "llm": "qwen2.5:7b",
+                "pii": "presidio-analyzer",
             }
             session.add(meeting)
             session.commit()
@@ -232,8 +266,10 @@ def process_meeting(meeting_id: UUID) -> None:
                 f"{meeting.processing_duration_s:.1f}s"
             )
             _safe_push_event(meeting_id, {
-                "status": "ready", "stage": "complete",
-                "progress": 1.0, "message": "Done",
+                "status": "ready",
+                "stage": "complete",
+                "progress": 1.0,
+                "message": "Done",
                 "duration_s": meeting.processing_duration_s,
             })
 
@@ -246,6 +282,8 @@ def process_meeting(meeting_id: UUID) -> None:
             session.commit()
 
             _safe_push_event(meeting_id, {
-                "status": "failed", "stage": "error",
-                "progress": None, "error": str(e),
+                "status": "failed",
+                "stage": "error",
+                "progress": None,
+                "error": str(e),
             })

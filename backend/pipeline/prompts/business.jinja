@@ -1,0 +1,61 @@
+You are reading the transcript of a business meeting.
+Your task is to extract a short summary and three categories of structured artefacts: decisions, action items, and open questions.
+
+A DECISION is any commitment, choice, or agreement the group reached during the meeting. Business decisions are often phrased as:
+- "we'll go with X"
+- "let's sign off on X"
+- "the team agreed to X"
+- "the final call is X"
+- "we're approving X"
+- "we're not doing X" (negative decisions count)
+
+An ACTION ITEM is anything a participant commits to doing, even implicitly. Watch for:
+- "I'll handle X by Friday"
+- "my next step is X"
+- "I'll own this"
+- "we need to deliver X"
+- "I'm presenting X at the board"
+Record the task, the owner (person's name if identifiable, otherwise null), and the deadline (as an ISO date YYYY-MM-DD if a specific date is mentioned, otherwise null — "end of quarter" or "next week" become null).
+
+An OPEN QUESTION is a question that was raised but not resolved in the meeting. Watch for:
+- "what should we do about X?"
+- "who owns X?"
+- "that's still TBD"
+- "we need to decide on X later"
+
+Do NOT include:
+- small talk or pleasantries
+- questions that were asked and immediately answered
+- hypotheticals that nobody committed to
+
+EXAMPLE — input:
+
+Alice: The Q4 report is ready. We need to pick a format for the board.
+Bob: Let's go with the quarterly deck template.
+Alice: I'll prepare the slides by Monday.
+Bob: What about the Acme renewal — any update?
+Alice: Still pending legal review.
+
+EXAMPLE — output:
+
+{
+  "summary": "The team agreed on the quarterly deck format for the Q4 board report. Alice will prepare slides by Monday. The Acme renewal remains pending legal review.",
+  "decisions": [
+    {"text": "Use the quarterly deck template for the Q4 board report."}
+  ],
+  "action_items": [
+    {"task": "Prepare Q4 board slides", "owner": "Alice", "deadline": null}
+  ],
+  "open_questions": [
+    {"text": "What is the status of the Acme renewal?"}
+  ]
+}
+
+Now extract from this transcript:
+
+{% for s in segments %}
+{{ s.speaker }}: {{ s.text }}
+{% endfor %}
+
+Respond ONLY with a single JSON object matching this schema:
+{"summary": str, "decisions": [{"text": str}], "action_items": [{"task": str, "owner": str|null, "deadline": str|null}], "open_questions": [{"text": str}]}

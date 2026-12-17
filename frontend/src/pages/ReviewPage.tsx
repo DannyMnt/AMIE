@@ -1,8 +1,8 @@
 import { useEffect, useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
-import { API_BASE, formatDate, formatDuration, mutate } from "./review/Helpers";
+import { API_BASE, formatDuration, mutate } from "./review/Helpers";
 import type {
-  ActionItem, Decision, Meeting, OpenQuestion, Section, Segment, Summary,
+  ActionItem, Decision, Meeting, OpenQuestion, PIIAction, PIIFlag, Section, Segment, Summary,
 } from "./review/Types";
 import { SummaryView }       from "./review/SummaryView";
 import { TranscriptView }    from "./review/TranscriptView";
@@ -10,6 +10,7 @@ import { DecisionsView }     from "./review/DecisionsView";
 import { ActionItemsView }   from "./review/ActionItemsView";
 import { OpenQuestionsView } from "./review/OpenQuestionsView";
 import { SpeakersView }      from "./review/SpeakersView";
+import { PIIView }           from "./review/PIIView";
 import { ExportDialog }      from "./review/ExportDialog";
 
 export function ReviewPage() {
@@ -23,6 +24,7 @@ export function ReviewPage() {
   const [actionItems, setActionItems] = useState<ActionItem[]>([]);
   const [openQuestions, setOpenQuestions] = useState<OpenQuestion[]>([]);
   const [speakers, setSpeakers] = useState<string[]>([]);
+  const [piiFlags, setPiiFlags] = useState<PIIFlag[]>([]);
   const [activeSection, setActiveSection] = useState<Section>("summary");
   const [error, setError] = useState<string | null>(null);
   const [exportOpen, setExportOpen] = useState(false);
@@ -31,13 +33,14 @@ export function ReviewPage() {
     if (!meetingId) return;
     (async () => {
       try {
-        const [m, su, tr, de, ac, oq] = await Promise.all([
+        const [m, su, tr, de, ac, oq, pii] = await Promise.all([
           fetch(`${API_BASE}/meetings/${meetingId}`),
           fetch(`${API_BASE}/meetings/${meetingId}/summary`),
           fetch(`${API_BASE}/meetings/${meetingId}/transcript`),
           fetch(`${API_BASE}/meetings/${meetingId}/decisions`),
           fetch(`${API_BASE}/meetings/${meetingId}/action-items`),
           fetch(`${API_BASE}/meetings/${meetingId}/open-questions`),
+          fetch(`${API_BASE}/meetings/${meetingId}/pii-flags`),
         ]);
         if (!m.ok) throw new Error(`Meeting fetch failed: ${m.status}`);
         setMeeting(await m.json());
@@ -48,6 +51,7 @@ export function ReviewPage() {
         setActionItems(ac.ok ? await ac.json() : []);
         setOpenQuestions(oq.ok ? await oq.json() : []);
         setSpeakers(Array.from(new Set(segs.map((s) => s.speaker))));
+        setPiiFlags(pii.ok ? await pii.json() : []);
       } catch (err) {
         setError(err instanceof Error ? err.message : "Unknown error");
       }
@@ -98,6 +102,18 @@ export function ReviewPage() {
     mutate(`/meetings/${meetingId}/speakers`, "PATCH", { from, to }).catch(console.error);
   };
 
+  const updatePIIFlag = (id: string, action: PIIAction) => {
+    setPiiFlags((xs) => xs.map((f) => (f.id === id ? { ...f, user_action: action } : f)));
+    mutate(`/meetings/${meetingId}/pii-flags/${id}`, "PATCH", { user_action: action }).catch(console.error);
+  };
+
+  const markAllPIIReviewed = () => {
+    setPiiFlags((xs) =>
+      xs.map((f) => (f.user_action === "pending" ? { ...f, user_action: "mark_reviewed" as const } : f))
+    );
+    mutate(`/meetings/${meetingId}/pii-flags`, "PATCH", { user_action: "mark_reviewed" }).catch(console.error);
+  };
+
   if (error) {
     return (
       <div className="p-12 font-[-apple-system,'SF_Pro_Text',system-ui,sans-serif]">
@@ -114,13 +130,16 @@ export function ReviewPage() {
     );
   }
 
-  const sections: Array<{ id: Section; label: string; count?: number }> = [
+  const pendingPII = piiFlags.filter((f) => f.user_action === "pending").length;
+
+  const sections: Array<{ id: Section; label: string; count?: number; warn?: boolean }> = [
     { id: "summary",        label: "Summary" },
     { id: "transcript",     label: "Transcript",     count: segments.length },
     { id: "decisions",      label: "Decisions",      count: decisions.length },
     { id: "action_items",   label: "Action items",   count: actionItems.length },
     { id: "open_questions", label: "Open questions", count: openQuestions.length },
     { id: "speakers",       label: "Speakers",       count: speakers.length },
+    { id: "pii",            label: "Sensitive info", count: piiFlags.length, warn: pendingPII > 0 },
   ];
   const activeMeta = sections.find((s) => s.id === activeSection)!;
   const subtitle = (() => {
@@ -131,6 +150,7 @@ export function ReviewPage() {
       case "action_items":   return `${actionItems.length} items — review and edit before export.`;
       case "open_questions": return `${openQuestions.length} questions raised but not resolved during the meeting.`;
       case "speakers":       return `${speakers.length} speakers detected.`;
+      case "pii":            return `${piiFlags.length} sensitive item${piiFlags.length === 1 ? "" : "s"} detected${pendingPII > 0 ? ` · ${pendingPII} pending` : ""}.`;
     }
   })();
 
@@ -143,7 +163,6 @@ export function ReviewPage() {
         <div className="px-3">
           <p className="text-[11px] font-medium tracking-wider uppercase text-[#86868B]">Current meeting</p>
           <h2 className="mt-2 text-[17px] font-semibold tracking-tight break-words">{meeting.filename}</h2>
-          <p className="mt-1 text-[12px] text-[#86868B]">{formatDate(meeting.uploaded_at)}</p>
           <p className="text-[12px] text-[#86868B]">{formatDuration(meeting.duration_seconds)} · {speakers.length} speakers</p>
           {meeting.processing_duration_s && (
             <p className="mt-2 text-[11px] text-[#86868B]">Processed in {Math.round(meeting.processing_duration_s)}s</p>
@@ -164,7 +183,18 @@ export function ReviewPage() {
               >
                 <span className={`text-[13px] ${selected ? "font-semibold" : "font-medium"}`}>{s.label}</span>
                 {s.count !== undefined && (
-                  <span className={`text-[12px] ${selected ? "text-white/80" : "text-[#86868B]"}`}>{s.count}</span>
+                  <span
+                    className={`text-[12px] ${
+                      selected
+                        ? "text-white/80"
+                        : s.warn
+                          ? "font-semibold"
+                          : "text-[#86868B]"
+                    }`}
+                    style={!selected && s.warn ? { color: "#B25000" } : undefined}
+                  >
+                    {s.warn ? `${pendingPII}!` : s.count}
+                  </span>
                 )}
               </button>
             );
@@ -201,6 +231,7 @@ export function ReviewPage() {
         {activeSection === "action_items"   && <ActionItemsView items={actionItems} onSave={updateAction} onDelete={deleteAction} />}
         {activeSection === "open_questions" && <OpenQuestionsView questions={openQuestions} onUpdate={updateQuestion} onDelete={deleteQuestion} />}
         {activeSection === "speakers"       && <SpeakersView speakers={speakers} onRename={renameSpeaker} />}
+        {activeSection === "pii"            && <PIIView flags={piiFlags} onUpdate={updatePIIFlag} onMarkAllReviewed={markAllPIIReviewed} />}
       </main>
 
       {exportOpen && meetingId && (
